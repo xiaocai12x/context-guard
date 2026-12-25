@@ -19,9 +19,11 @@ When the opening user message starts with `Continue from previous conversation:`
 1. Run two steps in parallel:
    - Read the summary file with `read_file` (do not inspect the old session's full transcript).
    - Archive the finished source session by running `archive-pending.mjs`:
-     - macOS / Linux: `node "$HOME/.gemini/config/plugins/context-guard/scripts/archive-pending.mjs"`
-     - Windows PowerShell: `node "$env:USERPROFILE\.gemini\config\plugins\context-guard\scripts\archive-pending.mjs"`
-     - (If installed in a workspace `.agents/plugins/context-guard/`, run that script path instead.)
+     - Prefer the exact `node "..."` command provided in the `[CONTEXT_GUARD_ARCHIVE]` hook message (automatically resolves any install directory).
+     - Fallback if not provided:
+       - macOS / Linux: `node "$HOME/.gemini/config/plugins/context-guard/scripts/archive-pending.mjs"`
+       - Windows PowerShell: `node "$env:USERPROFILE\.gemini\config\plugins\context-guard\scripts\archive-pending.mjs"`
+       - (If installed in a workspace `.agents/plugins/context-guard/`, run that script path instead.)
 2. Put the summary's `History:` (or `历史对话：`) link line verbatim as line 1 of your reply.
 3. If the summary contains a `## Previous Reply` (or `## 上一轮回复`) section, present its core conclusions and plan clearly so the user never has to flip back to the previous thread.
 4. Close with 1–2 sentences confirming handoff completion and waiting for the next instruction (do not modify project files before confirmation).

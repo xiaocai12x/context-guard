@@ -225,3 +225,115 @@ test('loadConfig tolerates UTF-8 BOM in user override config.json', () => {
     ctx.cleanup();
   }
 });
+
+test('SessionStart SYSTEM_MESSAGE before USER_INPUT is NOT misclassified as subagent, while true subagents remain ignored', () => {
+  const ctx = makeTempEnv();
+  try {
+    // Main conversation with SessionStart SYSTEM_MESSAGE at step 0 followed by USER_INPUT
+    const mainId = 'conv-sessionstart-1';
+    const { convDir: mainDir, transcriptPath: mainTp } = writeTranscript(ctx.brainDir, mainId, [
+      { step_index: 0, type: 'SYSTEM_MESSAGE', created_at: '2026-01-01T00:00:00Z', content: 'Workspace ready' },
+      { step_index: 1, type: 'USER_INPUT', created_at: '2026-01-01T00:00:01Z', content: 'Implement feature' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: '2026-01-01T00:00:10Z', input_tokens: 10000, cache_read_tokens: 285000, output_tokens: 300 },
+    ]);
+
+    const mainRes = runHook(
+      { hookEventName: 'PreInvocation', invocationNum: 0, conversationId: mainId, artifactDirectoryPath: mainDir, transcriptPath: mainTp },
+      ctx.env,
+    );
+    assert.equal(mainRes.injectSteps?.length, 1);
+    assert.match(mainRes.injectSteps[0].systemMessage.metadata.user_markdown, /Context getting long/);
+
+    // Subagent transcript whose SYSTEM_MESSAGE happens to mention the literal string "USER_INPUT"
+    const subId = 'conv-subagent-1';
+    const { convDir: subDir, transcriptPath: subTp } = writeTranscript(ctx.brainDir, subId, [
+      { step_index: 0, type: 'SYSTEM_MESSAGE', created_at: '2026-01-01T00:00:00Z', content: 'Audit code referencing "USER_INPUT" token' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-01-01T00:00:10Z', input_tokens: 10000, cache_read_tokens: 390000, output_tokens: 300 },
+    ]);
+
+    const subRes = runHook(
+      { hookEventName: 'PreInvocation', invocationNum: 0, conversationId: subId, artifactDirectoryPath: subDir, transcriptPath: subTp },
+      ctx.env,
+    );
+    assert.deepEqual(subRes, {});
+
+    // evaluate-impact counts the SessionStart main session and ignores the subagent
+    const evalOut = JSON.parse(
+      execFileSync(process.execPath, [EVAL_SCRIPT, '--save-baseline', '--json'], { env: ctx.env, encoding: 'utf8' }),
+    );
+    assert.equal(evalOut.summary.sessionCount, 1);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('Continuation Turn 1 injects resolved archive-pending.mjs path once and skips unrelated conversations', () => {
+  const ctx = makeTempEnv();
+  try {
+    const srcId = 'conv-src-1';
+    const contId = 'conv-cont-2';
+    const otherId = 'conv-other-9';
+    const contDir = path.join(ctx.brainDir, contId);
+    const otherDir = path.join(ctx.brainDir, otherId);
+    fs.mkdirSync(contDir, { recursive: true });
+    fs.mkdirSync(otherDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(ctx.dataDir, 'handoff_index.json'),
+      JSON.stringify({
+        version: 1,
+        chains: {
+          [srcId]: {
+            rootId: srcId,
+            sessions: [{ id: srcId }, { id: contId }],
+          },
+        },
+        sessionToRoot: {
+          [srcId]: srcId,
+          [contId]: srcId,
+        },
+        sealed: {},
+        pendingArchive: [srcId],
+      }),
+      'utf8',
+    );
+
+    // Unrelated conversation must NOT receive the archive hint
+    const otherRes = runHook(
+      { hookEventName: 'PreInvocation', invocationNum: 0, conversationId: otherId, artifactDirectoryPath: otherDir, lastUserInput: 'Fix typo' },
+      ctx.env,
+    );
+    assert.deepEqual(otherRes, {});
+
+    // Continuation Turn 1 receives exact resolved archive-pending.mjs path even before transcript exists
+    const contRes1 = runHook(
+      {
+        hookEventName: 'PreInvocation',
+        invocationNum: 0,
+        conversationId: contId,
+        artifactDirectoryPath: contDir,
+        lastUserInput: 'Continue from previous conversation: [Task](conversation://conv-src-1)\nContext summary: /tmp/HANDOFF.md',
+      },
+      ctx.env,
+    );
+    assert.equal(contRes1.injectSteps?.length, 1);
+    const hint = contRes1.injectSteps[0].systemMessage.systemMessage;
+    assert.match(hint, /\[CONTEXT_GUARD_ARCHIVE\]/);
+    assert.ok(hint.includes(ARCHIVE_SCRIPT));
+
+    // Deduplicated on subsequent turns in the same continuation conversation
+    const contRes2 = runHook(
+      {
+        hookEventName: 'PreInvocation',
+        invocationNum: 0,
+        conversationId: contId,
+        artifactDirectoryPath: contDir,
+        lastUserInput: 'Next step',
+      },
+      ctx.env,
+    );
+    assert.deepEqual(contRes2, {});
+  } finally {
+    ctx.cleanup();
+  }
+});

@@ -80,8 +80,12 @@ function analyzeSessionDisk(brainDir, convId) {
     return null;
   }
 
+  if (!text || !text.trim()) return null;
+  if (!text.includes('"USER_INPUT"')) return null; // skip subagent/worker conversations
+
   const lines = text.split('\n');
   let firstObj = null;
+  let hasUserInput = false;
   const stepMap = new Map();
 
   for (let i = 0; i < lines.length; i++) {
@@ -95,13 +99,15 @@ function analyzeSessionDisk(brainDir, convId) {
     }
     if (!firstObj) {
       firstObj = obj;
-      if (obj.type !== 'USER_INPUT') return null; // skip subagent/worker conversations
+    }
+    if (obj.type === 'USER_INPUT') {
+      hasUserInput = true;
     }
     const key = typeof obj.step_index === 'number' ? obj.step_index : `line_${i}`;
     stepMap.set(key, obj);
   }
 
-  if (!firstObj) return null;
+  if (!firstObj || !hasUserInput) return null;
 
   const steps = [...stepMap.entries()]
     .sort((a, b) => {

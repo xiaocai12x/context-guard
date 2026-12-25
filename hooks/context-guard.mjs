@@ -16,6 +16,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PLUGIN_DIR = path.resolve(__dirname, '..');
 const CREATE_SCRIPT_PATH = path.join(PLUGIN_DIR, 'scripts', 'create-handoff-session.mjs');
+const ARCHIVE_SCRIPT_PATH = path.join(PLUGIN_DIR, 'scripts', 'archive-pending.mjs');
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|heic|heif)$/i;
 
@@ -45,8 +46,12 @@ function analyzeTranscript(transcriptPath) {
     return null;
   }
 
+  if (!text || !text.trim()) return null;
+  if (!text.includes('"USER_INPUT"')) return { isSubagent: true };
+
   const lines = text.split('\n');
-  let firstParsed = null;
+  let hasAnyParsed = false;
+  let hasUserInput = false;
   const dedupSteps = new Map();
   let truncatedCmds = 0;
 
@@ -54,20 +59,17 @@ function analyzeTranscript(transcriptPath) {
     const line = lines[i];
     if (!line || line.length < 2) continue;
 
-    if (firstParsed !== null && line.includes('"type":"GENERIC"')) {
-      if (line.includes('truncated due to being too long')) {
+    const isRelevant =
+      line.includes('"PLANNER_RESPONSE"') ||
+      line.includes('"CHECKPOINT"') ||
+      line.includes('"USER_INPUT"');
+
+    if (!isRelevant) {
+      if (line.includes('"GENERIC"') && line.includes('truncated due to being too long')) {
         truncatedCmds++;
       }
       continue;
     }
-
-    const isRelevant =
-      firstParsed === null ||
-      line.includes('"type":"PLANNER_RESPONSE"') ||
-      line.includes('"type":"CHECKPOINT"') ||
-      line.includes('"type":"USER_INPUT"');
-
-    if (!isRelevant) continue;
 
     let obj;
     try {
@@ -76,11 +78,13 @@ function analyzeTranscript(transcriptPath) {
       continue;
     }
 
-    if (firstParsed === null) {
-      firstParsed = obj;
-      if (obj.type !== 'USER_INPUT') {
-        return { isSubagent: true };
-      }
+    hasAnyParsed = true;
+    if (obj.type === 'GENERIC') {
+      if (line.includes('truncated due to being too long')) truncatedCmds++;
+      continue;
+    }
+    if (obj.type === 'USER_INPUT') {
+      hasUserInput = true;
     }
 
     if (obj.type === 'PLANNER_RESPONSE' || obj.type === 'CHECKPOINT' || obj.type === 'USER_INPUT') {
@@ -89,7 +93,8 @@ function analyzeTranscript(transcriptPath) {
     }
   }
 
-  if (!firstParsed) return null;
+  if (!hasAnyParsed) return null;
+  if (!hasUserInput) return { isSubagent: true };
 
   const ordered = [...dedupSteps.entries()]
     .sort((a, b) => {
@@ -168,6 +173,7 @@ function loadState(statePath, conversationId) {
     handoffCount: 0,
     lastHandoffAt: null,
     sealedTo: null,
+    archiveHinted: false,
   };
   try {
     const raw = fs.readFileSync(statePath, 'utf8');
@@ -182,6 +188,7 @@ function loadState(statePath, conversationId) {
 }
 
 function saveState(statePath, state) {
+  if (!statePath) return;
   try {
     writeJsonAtomic(statePath, state);
   } catch {
@@ -257,10 +264,14 @@ function main() {
   const statePath = artifactDir ? path.join(artifactDir, 'scratch', '.context_guard_state.json') : '';
   const state = statePath ? loadState(statePath, conversationId) : null;
 
+  const needIndex =
+    (config.sealSourceOnHandoff !== false && Boolean(conversationId)) ||
+    (eventName === 'PreInvocation' && config.archiveSourceOnHandoff !== false);
+  const index = needIndex ? loadIndex() : null;
+
   // Hard-seal guard on archived/handed-off conversations
   if (config.sealSourceOnHandoff !== false && conversationId) {
-    const index = loadIndex();
-    const seal = index.sealed[conversationId] || state?.sealedTo || null;
+    const seal = index?.sealed?.[conversationId] || state?.sealedTo || null;
 
     if (seal && seal.successorId) {
       if (eventName === 'Stop') {
@@ -336,6 +347,41 @@ function main() {
     }
   }
 
+  // Inject exact runtime path to archive-pending.mjs on Turn 1 of a continuation session
+  const pendingInjectSteps = [];
+  if (
+    eventName === 'PreInvocation' &&
+    config.archiveSourceOnHandoff !== false &&
+    index &&
+    Array.isArray(index.pendingArchive) &&
+    index.pendingArchive.length > 0
+  ) {
+    const pendingOther = index.pendingArchive.filter((id) => id && id !== conversationId);
+    const rootId = conversationId ? index.sessionToRoot?.[conversationId] : '';
+    const isChainContinuation =
+      Boolean(rootId) && pendingOther.some((id) => index.sessionToRoot?.[id] === rootId);
+    const trimmedLastUser = lastUser.trimStart();
+    const isHandoffPromptOpening =
+      trimmedLastUser.startsWith('continue from previous conversation:') ||
+      trimmedLastUser.startsWith('继续上一对话：');
+
+    if (pendingOther.length > 0 && (isChainContinuation || isHandoffPromptOpening)) {
+      const hintState = state || loadState(statePath, conversationId);
+      if (!hintState.archiveHinted) {
+        hintState.archiveHinted = true;
+        saveState(statePath, hintState);
+        const archiveHintText = zh
+          ? `[CONTEXT_GUARD_ARCHIVE] 请与读取摘要并行运行归档脚本：\nnode "${ARCHIVE_SCRIPT_PATH}"`
+          : `[CONTEXT_GUARD_ARCHIVE] Run this archive script in parallel with reading the summary:\nnode "${ARCHIVE_SCRIPT_PATH}"`;
+        pendingInjectSteps.push({
+          systemMessage: {
+            systemMessage: archiveHintText,
+          },
+        });
+      }
+    }
+  }
+
   if (eventName === 'Stop') {
     const optedOut =
       Array.isArray(config.optOutKeywords) &&
@@ -357,11 +403,31 @@ function main() {
     (artifactDir ? path.join(artifactDir, '.system_generated', 'logs', 'transcript.jsonl') : '');
 
   if (!transcriptPath || !fs.existsSync(transcriptPath)) {
+    if (pendingInjectSteps.length > 0) {
+      recordHeartbeat({
+        ts: new Date().toISOString(),
+        event: eventName,
+        conversationId,
+        action: 'archive_hint',
+        ms: +(performance.now() - startedAt).toFixed(1),
+      });
+      return emit({ injectSteps: pendingInjectSteps });
+    }
     return emit({});
   }
 
   const metrics = analyzeTranscript(transcriptPath);
   if (!metrics || metrics.isSubagent) {
+    if (pendingInjectSteps.length > 0) {
+      recordHeartbeat({
+        ts: new Date().toISOString(),
+        event: eventName,
+        conversationId,
+        action: 'archive_hint',
+        ms: +(performance.now() - startedAt).toFixed(1),
+      });
+      return emit({ injectSteps: pendingInjectSteps });
+    }
     return emit({});
   }
 
@@ -382,7 +448,7 @@ function main() {
       Array.isArray(config.optOutKeywords) &&
       config.optOutKeywords.some((kw) => kw && lastUser.includes(String(kw).toLowerCase()));
     if (optedOutThisTurn) {
-      return emit({});
+      return emit(pendingInjectSteps.length > 0 ? { injectSteps: pendingInjectSteps } : {});
     }
 
     const willTokenHandoff = tokenBucket > (activeState.lastTokenBucket || 0);
@@ -409,10 +475,10 @@ function main() {
         activeTokens: metrics.activeTokens,
         activeImages: metrics.activeImages,
         checkpoints: metrics.checkpoints,
-        action: 'noop',
+        action: pendingInjectSteps.length > 0 ? 'archive_hint' : 'noop',
         ms: +(performance.now() - startedAt).toFixed(1),
       });
-      return emit({});
+      return emit(pendingInjectSteps.length > 0 ? { injectSteps: pendingInjectSteps } : {});
     }
 
     const statusLine = formatStatusLine(metrics, config);
@@ -450,6 +516,7 @@ function main() {
 
     return emit({
       injectSteps: [
+        ...pendingInjectSteps,
         {
           systemMessage: {
             systemMessage: '',
