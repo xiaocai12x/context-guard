@@ -1,0 +1,27 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "context-guard",
+  "displayName": "Context Guard",
+  "version": "1.0.0",
+  "description": "Deterministic context protection for Antigravity: enforces output-filtering rules, auto-hands off to clean continuation sessions with source archiving and split-brain sealing, and measures Before/After impact.",
+  "logo": "assets/logo.svg",
+  "license": "MIT",
+  "author": {
+    "name": "xiaocai12x",
+    "url": "https://github.com/xiaocai12x"
+  },
+  "homepage": "https://github.com/xiaocai12x/context-guard",
+  "repository": "https://github.com/xiaocai12x/context-guard",
+  "keywords": [
+    "antigravity",
+    "context-management",
+    "handoff",
+    "hooks",
+    "productivity"
+  ],
+  "suggestedPrompts": [
+    "Run evaluate-impact.mjs to measure Before vs After context metrics",
+    "Show my current Context Guard thresholds and recent hook activity",
+    "Tune Context Guard token, image, or language settings"
+  ]
+}

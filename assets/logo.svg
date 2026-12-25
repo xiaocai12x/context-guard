@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+  <defs>
+    <linearGradient id="shieldGrad" x1="36" y1="28" x2="220" y2="228" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="arcGrad" x1="76" y1="76" x2="184" y2="176" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="65%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#F87171"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer shield with ~10% transparent margin -->
+  <path
+    d="M128 28L206 58V122C206 173 172 211 128 228C84 211 50 173 50 122V58L128 28Z"
+    fill="url(#shieldGrad)"
+    stroke="#E0F2FE"
+    stroke-width="6"
+    stroke-linejoin="round"
+  />
+
+  <!-- Inner dark emblem backing for crisp contrast on both light and dark UI themes -->
+  <circle cx="128" cy="124" r="54" fill="#0F172A" fill-opacity="0.88"/>
+
+  <!-- Context gauge track -->
+  <circle
+    cx="128"
+    cy="124"
+    r="38"
+    stroke="#334155"
+    stroke-width="10"
+    stroke-linecap="round"
+    stroke-dasharray="178 62"
+    transform="rotate(135 128 124)"
+  />
+
+  <!-- Active context gauge arc (~68% sweet spot) -->
+  <circle
+    cx="128"
+    cy="124"
+    r="38"
+    stroke="url(#arcGrad)"
+    stroke-width="10"
+    stroke-linecap="round"
+    stroke-dasharray="132 108"
+    transform="rotate(135 128 124)"
+  />
+
+  <!-- Continuation relay arrow inside gauge -->
+  <path
+    d="M113 124H142M133 113L144 124L133 135"
+    stroke="#F8FAFC"
+    stroke-width="8"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+</svg>

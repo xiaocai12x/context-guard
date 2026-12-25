@@ -1,0 +1,204 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT = path.resolve(__dirname, '..');
+const HOOK_PATH = path.join(ROOT, 'hooks', 'context-guard.mjs');
+const CREATE_SCRIPT = path.join(ROOT, 'scripts', 'create-handoff-session.mjs');
+const ARCHIVE_SCRIPT = path.join(ROOT, 'scripts', 'archive-pending.mjs');
+const EVAL_SCRIPT = path.join(ROOT, 'scripts', 'evaluate-impact.mjs');
+
+function makeTempEnv() {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-test-'));
+  const dataDir = path.join(tmpRoot, 'data');
+  const brainDir = path.join(tmpRoot, 'brain');
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(brainDir, { recursive: true });
+  return {
+    tmpRoot,
+    dataDir,
+    brainDir,
+    env: {
+      ...process.env,
+      CONTEXT_GUARD_DATA_DIR: dataDir,
+      CONTEXT_GUARD_BRAIN_DIR: brainDir,
+      ANTIGRAVITY_LS_ADDRESS: '',
+      ANTIGRAVITY_CSRF_TOKEN: '',
+    },
+    cleanup: () => fs.rmSync(tmpRoot, { recursive: true, force: true }),
+  };
+}
+
+function writeTranscript(brainDir, convId, entries) {
+  const convDir = path.join(brainDir, convId);
+  const logDir = path.join(convDir, '.system_generated', 'logs');
+  fs.mkdirSync(logDir, { recursive: true });
+  const tp = path.join(logDir, 'transcript.jsonl');
+  fs.writeFileSync(tp, entries.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+  return { convDir, transcriptPath: tp };
+}
+
+function runHook(payload, env) {
+  const out = execFileSync(process.execPath, [HOOK_PATH], {
+    input: JSON.stringify(payload),
+    env,
+    encoding: 'utf8',
+  });
+  return JSON.parse(out);
+}
+
+test('PreInvocation warning banner, imminent handoff banner, and Stop takeover (EN)', () => {
+  const ctx = makeTempEnv();
+  try {
+    const convId = 'conv-en-1';
+    const { convDir, transcriptPath } = writeTranscript(ctx.brainDir, convId, [
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-01-01T00:00:00Z', content: 'Build feature' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-01-01T00:00:10Z', model: 'gemini-4-neon-xhigh', input_tokens: 10000, cache_read_tokens: 285000, output_tokens: 500 },
+    ]);
+
+    // 295K triggers warning banner once
+    const r1 = runHook(
+      { hookEventName: 'PreInvocation', invocationNum: 0, conversationId: convId, artifactDirectoryPath: convDir, transcriptPath },
+      ctx.env,
+    );
+    assert.equal(r1.injectSteps?.length, 1);
+    assert.match(r1.injectSteps[0].systemMessage.metadata.user_markdown, /Context getting long/);
+
+    // Second PreInvocation at same level is deduplicated (noop)
+    const r2 = runHook(
+      { hookEventName: 'PreInvocation', invocationNum: 0, conversationId: convId, artifactDirectoryPath: convDir, transcriptPath },
+      ctx.env,
+    );
+    assert.deepEqual(r2, {});
+
+    // Cross 350K -> imminent banner + Stop takeover
+    writeTranscript(ctx.brainDir, convId, [
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-01-01T00:00:00Z', content: 'Build feature' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-01-01T00:00:10Z', model: 'gemini-4-neon-xhigh', input_tokens: 15000, cache_read_tokens: 345000, output_tokens: 500 },
+    ]);
+
+    const r3 = runHook(
+      { hookEventName: 'PreInvocation', invocationNum: 0, conversationId: convId, artifactDirectoryPath: convDir, transcriptPath },
+      ctx.env,
+    );
+    assert.match(r3.injectSteps[0].systemMessage.metadata.user_markdown, /Context limit reached/);
+
+    const stopRes = runHook(
+      { hookEventName: 'Stop', terminationReason: 'NO_TOOL_CALL', continuationActive: false, fullyIdle: true, conversationId: convId, artifactDirectoryPath: convDir, transcriptPath },
+      ctx.env,
+    );
+    assert.equal(stopRes.decision, 'continue');
+    assert.match(stopRes.reason, /\[CONTEXT_GUARD_HANDOFF\]/);
+    assert.match(stopRes.reason, /create-handoff-session\.mjs/);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('Sealed conversation blocks new prompts and escapes brackets in successor link', () => {
+  const ctx = makeTempEnv();
+  try {
+    const convId = 'conv-sealed-1';
+    const { convDir, transcriptPath } = writeTranscript(ctx.brainDir, convId, [
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-01-01T00:00:00Z', content: 'Hello' },
+    ]);
+    const handoffPath = path.join(convDir, 'HANDOFF.md');
+    fs.writeFileSync(handoffPath, '# Summary\n', 'utf8');
+
+    fs.writeFileSync(
+      path.join(ctx.dataDir, 'handoff_index.json'),
+      JSON.stringify({
+        version: 1,
+        chains: {},
+        sessionToRoot: {},
+        pendingArchive: [],
+        sealed: {
+          [convId]: {
+            successorId: 'conv-next-2',
+            successorTitle: '[Part 2] Refactor Auth',
+            handoffPath,
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    const res = runHook(
+      { hookEventName: 'PreInvocation', invocationNum: 0, conversationId: convId, artifactDirectoryPath: convDir, transcriptPath, lastUserInput: 'keep going' },
+      ctx.env,
+    );
+    assert.equal(res.terminationBehavior, 'terminate');
+    assert.match(res.injectSteps[0].systemMessage.metadata.user_markdown, /\\\[Part 2\\\] Refactor Auth/);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('create-handoff-session --dry-run supports EN and ZH titles and escapes brackets', () => {
+  const ctx = makeTempEnv();
+  try {
+    const convId = 'conv-dry-1';
+    const { convDir } = writeTranscript(ctx.brainDir, convId, [
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-01-01T00:00:00Z', content: '<USER_REQUEST>\nCheck bugs\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-01-01T00:00:10Z', model: 'gemini-4-neon-xhigh', content: 'All fixed!' },
+    ]);
+    const handoffPath = path.join(convDir, 'HANDOFF.md');
+    fs.writeFileSync(handoffPath, '# Summary\n', 'utf8');
+
+    const enOut = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [CREATE_SCRIPT, '--handoff', handoffPath, '--source', convId, '--sourceTitle', 'Refactor API', '--dry-run'],
+        { env: ctx.env, encoding: 'utf8' },
+      ),
+    );
+    assert.equal(enOut.payload.title, '[Part 2] Refactor API');
+    assert.equal(enOut.markdownLinkPreview, '[\\[Part 2\\] Refactor API](conversation://<newId>)');
+    assert.equal(enOut.detectedModel, 'gemini-4-neon-xhigh');
+    assert.equal(enOut.capturedLastAnswerChars, 'All fixed!'.length);
+
+    const zhOut = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [CREATE_SCRIPT, '--handoff', handoffPath, '--source', convId, '--sourceTitle', '[Part 2] Refactor API', '--lang', 'zh', '--dry-run'],
+        { env: ctx.env, encoding: 'utf8' },
+      ),
+    );
+    assert.equal(zhOut.payload.title, '[续3] Refactor API');
+    assert.match(zhOut.historyLine, /^历史对话：/);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('archive-pending handles empty queue cleanly and evaluate-impact saves baseline', () => {
+  const ctx = makeTempEnv();
+  try {
+    const archiveOut = JSON.parse(
+      execFileSync(process.execPath, [ARCHIVE_SCRIPT], { env: ctx.env, encoding: 'utf8' }),
+    );
+    assert.deepEqual(archiveOut, { ok: true, archived: [], remaining: 0 });
+
+    writeTranscript(ctx.brainDir, 'conv-eval-1', [
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-01-01T00:00:00Z', content: 'test' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-01-01T00:00:05Z', input_tokens: 5000, cache_read_tokens: 100000, output_tokens: 200, tool_calls: [{ name: 'run_command', args: {} }] },
+      { step_index: 2, type: 'GENERIC', exit_code: 0, content: 'Command exited with code 0.\nok' },
+    ]);
+
+    const evalOut = JSON.parse(
+      execFileSync(process.execPath, [EVAL_SCRIPT, '--save-baseline', '--json'], { env: ctx.env, encoding: 'utf8' }),
+    );
+    assert.equal(evalOut.summary.sessionCount, 1);
+    assert.equal(evalOut.summary.totalRunCommands, 1);
+    assert.equal(evalOut.summary.truncationRatePct, 0);
+    assert.ok(fs.existsSync(path.join(ctx.dataDir, 'baseline.json')));
+  } finally {
+    ctx.cleanup();
+  }
+});

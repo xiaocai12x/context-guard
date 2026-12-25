@@ -1,0 +1,11 @@
+# Runtime state & user overrides (never commit personal data)
+baseline.json
+handoff_index.json
+last_run.json
+config.local.json
+*.tmp.*
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.log

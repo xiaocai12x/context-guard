@@ -1,0 +1,15 @@
+{
+  "enabled": true,
+  "language": "en",
+  "tokenWarning": 280000,
+  "tokenHandoff": 350000,
+  "tokenEscalation": 430000,
+  "imageWarning": 12,
+  "imageHandoff": 15,
+  "maxCheckpoints": 1,
+  "autoCreateContinuation": true,
+  "archiveSourceOnHandoff": true,
+  "sealSourceOnHandoff": true,
+  "optOutKeywords": [],
+  "unsealKeywords": []
+}
