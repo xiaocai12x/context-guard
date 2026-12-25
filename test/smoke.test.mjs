@@ -202,3 +202,26 @@ test('archive-pending handles empty queue cleanly and evaluate-impact saves base
     ctx.cleanup();
   }
 });
+
+test('loadConfig tolerates UTF-8 BOM in user override config.json', () => {
+  const ctx = makeTempEnv();
+  try {
+    fs.writeFileSync(
+      path.join(ctx.dataDir, 'config.json'),
+      '\uFEFF' + JSON.stringify({ language: 'zh', tokenWarning: 200000, tokenHandoff: 250000 }),
+      'utf8',
+    );
+    const convId = 'conv-bom-1';
+    const { convDir, transcriptPath } = writeTranscript(ctx.brainDir, convId, [
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-01-01T00:00:00Z', content: 'hi' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-01-01T00:00:05Z', input_tokens: 10000, cache_read_tokens: 210000 },
+    ]);
+    const res = runHook(
+      { hookEventName: 'PreInvocation', invocationNum: 0, conversationId: convId, artifactDirectoryPath: convDir, transcriptPath },
+      ctx.env,
+    );
+    assert.match(res.injectSteps[0].systemMessage.metadata.user_markdown, /上下文偏长/);
+  } finally {
+    ctx.cleanup();
+  }
+});
