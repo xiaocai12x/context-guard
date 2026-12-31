@@ -337,3 +337,93 @@ test('Continuation Turn 1 injects resolved archive-pending.mjs path once and ski
     ctx.cleanup();
   }
 });
+
+test('Mid-turn soft brake fires once per bucket, escalates at 430K, and re-reminds on +30K wakeup', () => {
+  const ctx = makeTempEnv();
+  try {
+    const convId = 'conv-brake-1';
+    const { convDir, transcriptPath } = writeTranscript(ctx.brainDir, convId, [
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-01-01T00:00:00Z', content: 'Long autonomous task' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-01-01T00:00:10Z', input_tokens: 10000, cache_read_tokens: 350000 },
+    ]);
+
+    // Non-multiple of midTurnCheckInterval (4) is fast noop
+    const rSkip = runHook(
+      { hookEventName: 'PreInvocation', invocationNum: 2, conversationId: convId, artifactDirectoryPath: convDir, transcriptPath },
+      ctx.env,
+    );
+    assert.deepEqual(rSkip, {});
+
+    // invocationNum === 4 crosses 350K -> fires soft brake + UI banner once
+    const r4 = runHook(
+      { hookEventName: 'PreInvocation', invocationNum: 4, conversationId: convId, artifactDirectoryPath: convDir, transcriptPath },
+      ctx.env,
+    );
+    assert.match(r4.injectSteps[0].systemMessage.systemMessage, /Context Guard Soft Brake/);
+    assert.match(r4.injectSteps[0].systemMessage.metadata.user_markdown, /Context limit reached/);
+
+    // invocationNum === 8 in same bucket -> deduplicated noop
+    const r8 = runHook(
+      { hookEventName: 'PreInvocation', invocationNum: 8, conversationId: convId, artifactDirectoryPath: convDir, transcriptPath },
+      ctx.env,
+    );
+    assert.deepEqual(r8, {});
+
+    // Background-task wakeup (invocationNum === 0) after +35K growth -> quiet model-only reminder
+    writeTranscript(ctx.brainDir, convId, [
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-01-01T00:00:00Z', content: 'Long autonomous task' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-01-01T00:00:10Z', input_tokens: 15000, cache_read_tokens: 380000 },
+    ]);
+    const rWake = runHook(
+      { hookEventName: 'PreInvocation', invocationNum: 0, conversationId: convId, artifactDirectoryPath: convDir, transcriptPath },
+      ctx.env,
+    );
+    assert.match(rWake.injectSteps[0].systemMessage.systemMessage, /Context Guard Soft Brake/);
+    assert.equal(rWake.injectSteps[0].systemMessage.metadata, undefined);
+
+    // Mid-turn escalation past 430K at invocationNum === 12 -> urgent wrap-up brake
+    writeTranscript(ctx.brainDir, convId, [
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-01-01T00:00:00Z', content: 'Long autonomous task' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-01-01T00:00:10Z', input_tokens: 20000, cache_read_tokens: 420000 },
+    ]);
+    const r12 = runHook(
+      { hookEventName: 'PreInvocation', invocationNum: 12, conversationId: convId, artifactDirectoryPath: convDir, transcriptPath },
+      ctx.env,
+    );
+    assert.match(r12.injectSteps[0].systemMessage.systemMessage, /Context Guard Urgent Wrap-up/);
+    assert.match(r12.injectSteps[0].systemMessage.metadata.user_markdown, /Context limit reached/);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('softBrakeEnabled=false disables mid-turn injection and keeps imminent banner zero-token for model', () => {
+  const ctx = makeTempEnv();
+  try {
+    fs.writeFileSync(
+      path.join(ctx.dataDir, 'config.json'),
+      JSON.stringify({ softBrakeEnabled: false }),
+      'utf8',
+    );
+    const convId = 'conv-nobrake-1';
+    const { convDir, transcriptPath } = writeTranscript(ctx.brainDir, convId, [
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-01-01T00:00:00Z', content: 'Task' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-01-01T00:00:10Z', input_tokens: 10000, cache_read_tokens: 350000 },
+    ]);
+
+    const rMid = runHook(
+      { hookEventName: 'PreInvocation', invocationNum: 4, conversationId: convId, artifactDirectoryPath: convDir, transcriptPath },
+      ctx.env,
+    );
+    assert.deepEqual(rMid, {});
+
+    const r0 = runHook(
+      { hookEventName: 'PreInvocation', invocationNum: 0, conversationId: convId, artifactDirectoryPath: convDir, transcriptPath },
+      ctx.env,
+    );
+    assert.equal(r0.injectSteps[0].systemMessage.systemMessage, '');
+    assert.match(r0.injectSteps[0].systemMessage.metadata.user_markdown, /Context limit reached/);
+  } finally {
+    ctx.cleanup();
+  }
+});

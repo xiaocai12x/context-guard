@@ -4,6 +4,8 @@
 
 When scanning large codebases or directories, searching many files, inspecting bulk Git/API responses, or analyzing long logs, filter and aggregate inside a short shell, PowerShell, Python, or Node command so **only concise summaries or Top-N matches are printed** — never dump unbounded raw output into the conversation context.
 
+- **Windows PowerShell 5.1 quoting guardrail**: Do not stuff multi-line scripts into double-quoted `python -c "..."`, `node -e "..."`, or `ssh host "..."` (nor pass POSIX `grep`/`base64` or unsupported `**` globstars to `Select-String` in PS 5.1). Pipe a single-quoted here-string instead: `@' ... '@ | python -`, `@' ... '@ | node`, or `@' ... '@ | ssh host bash -s`.
+
 ## 2. Automatic Handoff Protocol
 
 When a lifecycle hook emits a `[CONTEXT_GUARD_HANDOFF]` (or `[自动换对话]`) directive, execute immediately without asking the user or continuing business edits:

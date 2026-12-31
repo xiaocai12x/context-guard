@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "context-guard",
   "displayName": "Context Guard",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Deterministic context protection for Antigravity: enforces output-filtering rules, auto-hands off to clean continuation sessions with source archiving and split-brain sealing, and measures Before/After impact.",
   "logo": "assets/logo.svg",
   "license": "MIT",

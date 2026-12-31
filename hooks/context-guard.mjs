@@ -167,6 +167,7 @@ function loadState(statePath, conversationId) {
     warnedToken: false,
     warnedImage: false,
     lastImminentKey: '',
+    lastSoftBrakeTokens: 0,
     lastTokenBucket: 0,
     lastCheckpointBucket: 0,
     lastImageBucket: 0,
@@ -223,6 +224,17 @@ function formatStatusLine(metrics, config) {
   return `${formatK(metrics.activeTokens)} / ${formatK(config.tokenHandoff)} tokens, images ${metrics.activeImages} / ${config.imageHandoff}, compactions ${metrics.checkpoints} / ${config.maxCheckpoints}`;
 }
 
+function buildSoftBrakeMessage(statusLine, zh, isEscalation) {
+  if (zh) {
+    return isEscalation
+      ? `[Context Guard 紧急收口] 当前已达高水位（${statusLine}）。请立刻结束当前最小原子步骤并汇报收口，严禁开启新子任务或下一轮后台命令，以便触发干净换对话。`
+      : `[Context Guard 软刹车] 已达换对话上限（${statusLine}）。请完成当前最小原子步骤后立刻停下汇报收口，不要继续开启新子任务或后台命令，以便触发干净换对话。`;
+  }
+  return isEscalation
+    ? `[Context Guard Urgent Wrap-up] High context watermark reached (${statusLine}). Finish your current minimal atomic step and wrap up immediately—do not start new subtasks or background commands so clean handoff can run.`
+    : `[Context Guard Soft Brake] Context handoff limit reached (${statusLine}). Finish your current minimal atomic step and wrap up concisely without starting new subtasks or background commands so clean handoff can run.`;
+}
+
 function main() {
   const startedAt = performance.now();
   let rawInput = '';
@@ -245,11 +257,20 @@ function main() {
 
   const zh = isZh(config);
   const eventName = input.hookEventName || '';
+  const invocationNum = Number(input.invocationNum || 0);
   const conversationId = String(input.conversationId || '');
   const lastUser = String(input.lastUserInput || '').toLowerCase();
 
   if (eventName === 'PreInvocation') {
-    if (Number(input.invocationNum || 0) !== 0) return emit({});
+    if (invocationNum > 0) {
+      const interval = Number(config.midTurnCheckInterval ?? 4);
+      if (config.softBrakeEnabled === false || !Number.isFinite(interval) || interval <= 0) {
+        return emit({});
+      }
+      if (invocationNum % interval !== 0) {
+        return emit({});
+      }
+    }
   } else if (eventName === 'Stop') {
     if (input.terminationReason !== 'NO_TOOL_CALL') return emit({});
     if (input.continuationActive === true) return emit({});
@@ -264,13 +285,15 @@ function main() {
   const statePath = artifactDir ? path.join(artifactDir, 'scratch', '.context_guard_state.json') : '';
   const state = statePath ? loadState(statePath, conversationId) : null;
 
+  const isTurnStartOrStop = eventName === 'Stop' || invocationNum === 0;
   const needIndex =
-    (config.sealSourceOnHandoff !== false && Boolean(conversationId)) ||
-    (eventName === 'PreInvocation' && config.archiveSourceOnHandoff !== false);
+    isTurnStartOrStop &&
+    ((config.sealSourceOnHandoff !== false && Boolean(conversationId)) ||
+      (eventName === 'PreInvocation' && config.archiveSourceOnHandoff !== false));
   const index = needIndex ? loadIndex() : null;
 
-  // Hard-seal guard on archived/handed-off conversations
-  if (config.sealSourceOnHandoff !== false && conversationId) {
+  // Hard-seal guard on archived/handed-off conversations (turn start or stop only)
+  if (config.sealSourceOnHandoff !== false && conversationId && isTurnStartOrStop) {
     const seal = index?.sealed?.[conversationId] || state?.sealedTo || null;
 
     if (seal && seal.successorId) {
@@ -351,6 +374,7 @@ function main() {
   const pendingInjectSteps = [];
   if (
     eventName === 'PreInvocation' &&
+    invocationNum === 0 &&
     config.archiveSourceOnHandoff !== false &&
     index &&
     Array.isArray(index.pendingArchive) &&
@@ -456,6 +480,61 @@ function main() {
     const willImageHandoff = imageBucket > (activeState.lastImageBucket || 0);
     const willHandoffThisTurn = willTokenHandoff || willCheckpointHandoff || willImageHandoff;
 
+    const imminentKey = `${tokenBucket}:${checkpointBucket}:${imageBucket}`;
+    const needImminentNotice = willHandoffThisTurn && activeState.lastImminentKey !== imminentKey;
+    const needWakeupReminder =
+      invocationNum === 0 &&
+      willHandoffThisTurn &&
+      !needImminentNotice &&
+      config.softBrakeEnabled !== false &&
+      metrics.activeTokens - (activeState.lastSoftBrakeTokens || 0) >= 30000;
+
+    // Mid-turn checks (invocationNum > 0) only fire when crossing into a new imminent/escalation bucket
+    // and never while a Stop-triggered handoff sequence is already underway.
+    if (invocationNum > 0) {
+      const recentHandoffMs = activeState.lastHandoffAt ? Date.now() - Date.parse(activeState.lastHandoffAt) : Infinity;
+      if (!needImminentNotice || recentHandoffMs < 180000) {
+        return emit({});
+      }
+      const statusLine = formatStatusLine(metrics, config);
+      const isEscalation = tokenBucket >= 2;
+      const banner = zh
+        ? `> 已达上限（${statusLine}），完成当前步骤后将自动转入新对话。`
+        : `> Context limit reached (${statusLine}) — will wrap up current step and auto-handoff.`;
+      const brakeMsg = buildSoftBrakeMessage(statusLine, zh, isEscalation);
+
+      activeState.lastImminentKey = imminentKey;
+      activeState.lastSoftBrakeTokens = metrics.activeTokens;
+      activeState.warnedToken = true;
+      activeState.warnedImage = true;
+      saveState(statePath, activeState);
+
+      recordHeartbeat({
+        ts: new Date().toISOString(),
+        event: eventName,
+        invocationNum,
+        conversationId,
+        activeTokens: metrics.activeTokens,
+        activeImages: metrics.activeImages,
+        checkpoints: metrics.checkpoints,
+        action: isEscalation ? 'mid_turn_escalation_brake' : 'mid_turn_soft_brake',
+        ms: +(performance.now() - startedAt).toFixed(1),
+      });
+
+      return emit({
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage: brakeMsg,
+              metadata: {
+                user_markdown: banner,
+              },
+            },
+          },
+        ],
+      });
+    }
+
     const needTokenWarn =
       metrics.activeTokens >= config.tokenWarning &&
       metrics.activeTokens < config.tokenHandoff &&
@@ -464,10 +543,8 @@ function main() {
       metrics.activeImages >= config.imageWarning &&
       metrics.activeImages < config.imageHandoff &&
       !activeState.warnedImage;
-    const imminentKey = `${tokenBucket}:${checkpointBucket}:${imageBucket}`;
-    const needImminentNotice = willHandoffThisTurn && activeState.lastImminentKey !== imminentKey;
 
-    if (!needImminentNotice && !needTokenWarn && !needImageWarn) {
+    if (!needImminentNotice && !needWakeupReminder && !needTokenWarn && !needImageWarn) {
       recordHeartbeat({
         ts: new Date().toISOString(),
         event: eventName,
@@ -482,11 +559,43 @@ function main() {
     }
 
     const statusLine = formatStatusLine(metrics, config);
+    const isEscalation = tokenBucket >= 2;
+
+    if (needWakeupReminder) {
+      const brakeMsg = buildSoftBrakeMessage(statusLine, zh, isEscalation);
+      activeState.lastSoftBrakeTokens = metrics.activeTokens;
+      saveState(statePath, activeState);
+
+      recordHeartbeat({
+        ts: new Date().toISOString(),
+        event: eventName,
+        conversationId,
+        activeTokens: metrics.activeTokens,
+        activeImages: metrics.activeImages,
+        checkpoints: metrics.checkpoints,
+        action: 'wakeup_soft_brake',
+        ms: +(performance.now() - startedAt).toFixed(1),
+      });
+
+      return emit({
+        injectSteps: [
+          ...pendingInjectSteps,
+          {
+            systemMessage: {
+              systemMessage: brakeMsg,
+            },
+          },
+        ],
+      });
+    }
+
     let banner = '';
+    let modelMsg = '';
     let action = 'warn_banner';
 
     if (needImminentNotice) {
       activeState.lastImminentKey = imminentKey;
+      activeState.lastSoftBrakeTokens = metrics.activeTokens;
       activeState.warnedToken = true;
       activeState.warnedImage = true;
       saveState(statePath, activeState);
@@ -494,6 +603,9 @@ function main() {
       banner = zh
         ? `> 已达上限（${statusLine}），本轮回复完会自动转入新对话。`
         : `> Context limit reached (${statusLine}) — will auto-handoff to a fresh conversation after this reply.`;
+      if (config.softBrakeEnabled !== false) {
+        modelMsg = buildSoftBrakeMessage(statusLine, zh, isEscalation);
+      }
     } else {
       if (needTokenWarn) activeState.warnedToken = true;
       if (needImageWarn) activeState.warnedImage = true;
@@ -519,7 +631,7 @@ function main() {
         ...pendingInjectSteps,
         {
           systemMessage: {
-            systemMessage: '',
+            systemMessage: modelMsg,
             metadata: {
               user_markdown: banner,
             },
